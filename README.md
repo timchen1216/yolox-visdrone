@@ -41,6 +41,29 @@ YOLOX-S (8.94M params), input 800×800, 20 epochs from COCO weights, single RTX 
 
 Mean values from `trtexec`. Model time only; preprocessing, box decoding and NMS run outside the engine.
 
+### INT8 post-training quantization
+
+Calibration: 500 random **train** images (seed 0, list in `scripts/calib_list.txt`), preprocessed with YOLOX's own `preproc` so the calibration input distribution matches inference exactly. Accuracy is measured on the engines themselves with `scripts/trt_eval.py` (same decode and NMS as YOLOX's PyTorch eval). Speed is from `trtexec`; both engines were re-measured in the same session.
+
+| Engine | Non-INT8 layers | Build | GPU compute (ms) | + CUDA Graph (ms) | AP | AP50 | AP_small | Output cosine vs FP32 | Size |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| FP16 | FP16 | ✅ | 1.298 | **0.791** | **21.72** | 38.72 | 12.50 | 0.999995 | 18.3 MiB |
+| INT8 explicit (ModelOpt Q/DQ, entropy) | FP32 | ✅ | 1.293 | **0.784** | 20.90 | 38.22 | 11.86 | 0.963 | 13.3 MiB |
+| INT8 explicit (ModelOpt Q/DQ, entropy) | FP16 | ❌ Myelin error | – | – | – | – | – | – | – |
+| INT8 implicit (`IInt8EntropyCalibrator2`) | FP16 | ❌ Myelin error | – | – | – | – | – | – | – |
+
+The FP16 engine evaluated through TensorRT reproduces the PyTorch AP (21.72 vs 21.7), which validates the evaluation script before comparing INT8. "Output cosine" compares raw engine output with ONNX Runtime FP32 on 20 val images.
+
+Per-class AP, FP16 → INT8 (FP32 non-quantized layers):
+
+| Class | FP16 | INT8 | Δ | Class | FP16 | INT8 | Δ |
+|-------|-----:|-----:|--:|-------|-----:|-----:|--:|
+| car | 52.46 | 50.84 | −1.62 | motor | 19.86 | 18.92 | −0.94 |
+| bus | 33.39 | 32.08 | −1.31 | tricycle | 13.63 | 12.76 | −0.87 |
+| van | 27.80 | 27.11 | −0.69 | people | 14.00 | 13.41 | −0.59 |
+| truck | 22.26 | 21.27 | −0.99 | bicycle | 6.26 | 5.94 | −0.32 |
+| pedestrian | 19.63 | 18.88 | −0.75 | awning-tricycle | 7.95 | 7.83 | −0.12 |
+
 * * *
 
 ## Analysis
@@ -66,6 +89,12 @@ AR rose by only 0.5, so the missed objects are mostly never detected rather than
 **5. Training loss is a poor progress signal here; AP is the one to watch.** Total loss dropped quickly in the first epochs (7.2 → about 4.7 by epoch 5) and then fluctuated between 4.5 and 5.0, while val AP still rose from 17.0 (epoch 10) to 21.5 (epoch 15). Mosaic batches vary widely in difficulty (an empty highway vs. a packed street) and the input size changes every 10 iterations, so per-iteration loss is noisy. The final 5 epochs without mosaic added only 0.2 AP, suggesting the model was close to converged for this resolution and schedule.
 
 **6. Deployment: the same launch-bound pattern as in yolox-deploy.** Without CUDA Graph, enqueue time (1.33 ms) exceeds GPU compute time (1.30 ms) and `trtexec` warns that throughput is bound by enqueue. CUDA Graph cuts enqueue to about 0.005 ms and GPU compute to 0.81 ms. Going from 640 to 800 raises compute by 1.56× (about 26.8 → 41.8 GFLOPs) but latency only by 1.33×: at batch 1 a small model does not saturate the GPU's 70 SMs, so part of the extra work uses otherwise idle capacity. H2D time rose by 1.5×, matching the pixel ratio (800² / 640² = 1.56).
+
+**7. INT8: the build that works is no faster than FP16, and the faster combination does not build.** Explicit quantization (ModelOpt inserts Q/DQ nodes carrying the calibrated scales into the ONNX) was chosen over TensorRT's implicit calibrator, which is deprecated since TRT 10.1. With explicit Q/DQ, the placement of INT8 layers is fixed by the graph rather than left to the builder. Two findings:
+- *Only INT8 + FP32 builds.* The non-quantized ops (every SiLU's Sigmoid×Mul, Concat, Resize, the head's tail) then run in FP32. These element-wise layers are memory-bound and move twice the bytes of FP16, which cancels what the convolutions gain from INT8. At batch 1 the small convolutions do not saturate the GPU anyway. Result: 0.784 vs 0.791 ms with CUDA Graph, i.e. no speed-up, for −0.82 AP.
+- *INT8 + FP16 fails inside TensorRT's Myelin graph compiler* (see Issues), both with ModelOpt Q/DQ and with the implicit calibrator, whose ONNX has no Q/DQ nodes at all. So the cause is not the ModelOpt graph but TRT 10.16's handling of INT8 activations mixed with FP16 layers on this network and GPU. Bisection: weights-only Q/DQ builds and a single activation Q/DQ builds. The first activation Q/DQ that breaks the build is the one after a CSP block's Concat (`dark2.1/conv3` input), but removing all of those is not enough.
+
+On accuracy, the largest per-class drops are `car` (−1.6) and `bus` (−1.3), not the small, rare classes. Their high AP depends on precise boxes at strict IoU, which is where quantization error in box regression shows. `bicycle` and `awning-tricycle` already score only 6–8 AP, because the model mostly fails to detect them at all. With so few instances, their small deltas are within noise and do not prove robustness.
 
 * * *
 
@@ -141,7 +170,12 @@ yolo_deploy/
 ├── weights/                  # .pth / .onnx / .engine (not tracked)
 └── yolox-visdrone/           # this repo
     ├── scripts/
-    │   └── visdrone2coco.py  # VisDrone → COCO conversion
+    │   ├── visdrone2coco.py        # VisDrone → COCO conversion
+    │   ├── trt_eval.py             # COCO eval of a TensorRT engine (+ raw-output parity vs ORT)
+    │   ├── make_calib.py           # INT8 calibration set from train
+    │   ├── calib_list.txt          # the 500 sampled calibration images
+    │   ├── quantize_int8.py        # ModelOpt explicit Q/DQ PTQ
+    │   └── build_int8_implicit.py  # implicit-calibrator INT8 engine (fallback)
     ├── exps/
     │   └── yolox_s_visdrone.py
     ├── results/
@@ -200,6 +234,23 @@ trtexec --loadEngine=../weights/yolox_s_visdrone_fp16.engine --useCudaGraph
 
 ONNX output: `[1, 13125, 15]`, where 13125 = 100² + 50² + 25² grid points (strides 8 / 16 / 32 at 800×800) and 15 = 4 box offsets + 1 objectness + 10 class scores.
 
+### 6. INT8 and engine evaluation
+
+These steps run in a separate env, because ModelOpt pins an older onnxruntime-gpu. Paths are resolved from the script location, so run them from `yolo_deploy/`:
+
+```bash
+conda create -n yolox-int8 --clone yolox-deploy -y && conda activate yolox-int8
+pip install C:\TensorRT-10.16.1.11\python\tensorrt-10.16.1.11-cp310-none-win_amd64.whl "nvidia-modelopt[onnx]"
+
+python yolox-visdrone/scripts/trt_eval.py --engine weights/yolox_s_visdrone_fp16.engine --parity 20   # FP16 baseline
+python yolox-visdrone/scripts/make_calib.py --n 500 --seed 0
+python yolox-visdrone/scripts/quantize_int8.py --method entropy --high-precision fp32
+trtexec --onnx=weights/yolox_s_visdrone_int8_entropy_fp32rest.onnx --saveEngine=weights/yolox_s_visdrone_int8_entropy_fp32rest.engine --stronglyTyped
+python yolox-visdrone/scripts/trt_eval.py --engine weights/yolox_s_visdrone_int8_entropy_fp32rest.engine --parity 20
+```
+
+`quantize_int8.py --high-precision fp16` and `build_int8_implicit.py` reproduce the Myelin build error described in Issues.
+
 * * *
 
 ## Issues Encountered
@@ -212,6 +263,9 @@ ONNX output: `[1, 13125, 15]`, where 13125 = 100² + 50² + 25² grid points (st
 | 2.5 s/iter and 13 GB GPU memory at the start of training | `-o` pre-allocates GPU memory, plus cuDNN autotuning for each new multiscale input size | Drop `-o`; the autotuning cost disappears once every input size has been seen |
 | `trtexec` not found in a new terminal | `PATH` set with `set` lasts only for that terminal session | Re-run `set PATH=<TensorRT>\bin;<TensorRT>\lib;%PATH%`, or add it to the system environment variables |
 | pycocotools prints `-1.000` for overall AP when `maxDets` is changed | Its summary hard-codes `maxDets=100` for the first line | Average the per-class AP table instead |
+| INT8 engine build fails: `MyelinCheckException ... utils.cpp:4054: CHECK(0) failed`, `Could not find any implementation for node {ForeignNode[...]}` | TRT 10.16 Myelin fails to compile this network when INT8 activations and FP16 layers coexist (explicit Q/DQ with FP16 scales, or implicit calibrator with `--int8 --fp16`). Weights-only Q/DQ, a single activation Q/DQ, or INT8 + FP32 all build. The first trigger found was the Q/DQ after the CSP Concat (`conv3` input), but not the only one | Not resolved. Workaround: Q/DQ ONNX with FP32 non-quantized ops (`high_precision_dtype=fp32`) + `--stronglyTyped` builds, but runs no faster than FP16 |
+| `--fp16` has no effect on a Q/DQ model built with `--stronglyTyped` | Strongly typed networks take every tensor's precision from the ONNX types | Set the non-quantized dtype in the ONNX itself (ModelOpt `high_precision_dtype`) |
+| `pip install nvidia-modelopt[onnx]` downgrades onnxruntime-gpu 1.23.2 → 1.22.0 | ModelOpt pins its ORT version | Install into a cloned env (`conda create -n yolox-int8 --clone yolox-deploy`) |
 
 * * *
 
@@ -221,6 +275,6 @@ ONNX output: `[1, 13125, 15]`, where 13125 = 100² + 50² + 25² grid points (st
 - **P2 detection head** (stride 4) for tiny objects
 - **Higher input resolution** (e.g. 1024) and a speed/accuracy comparison
 - **Vectorise SimOTA's per-GT `topk` loop** to speed up training on dense datasets
-- **INT8 quantisation** with calibration on VisDrone images, checking the AP drop against FP16
+- [x] ~~**INT8 quantisation** with calibration on VisDrone images, checking the AP drop against FP16~~. Done (see [INT8 post-training quantization](#int8-post-training-quantization)). INT8 + FP32 costs −0.8 AP for no speed-up. INT8 + FP16 is blocked by a TensorRT 10.16 Myelin build error. Worth retrying on another TensorRT version or GPU.
 - **Rebuild and benchmark on a Jetson** device (engines are tied to the GPU architecture)
 - **Multi-object tracking** on VisDrone-MOT using this detector
