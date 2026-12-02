@@ -20,6 +20,29 @@ YOLOX-S (8.94M params), input 800×800, 20 epochs from COCO weights, single RTX 
 | 15 | 21.5 | 38.5 | 20.4 | 12.4 | 32.3 | 50.5 | 34.9 |
 | **20 (final)** | **21.7** | **38.7** | **20.9** | **12.4** | **32.5** | **49.5** | **35.0** |
 
+### Before vs after fine-tuning
+
+The COCO-pretrained YOLOX-S has no `van`, `tricycle` or `awning-tricycle` class, so both models are scored on the 6 classes the two label sets share (`scripts/eval_baseline.py`): `pedestrian` + `people` → person, `car` + `van` → car, `bicycle`, `truck`, `bus`, `motor` (COCO `motorcycle`). `tricycle` / `awning-tricycle` boxes become don't-care regions, so a detection on them is neither TP nor FP. NMS is re-run after the class mapping. The script reproduces the fine-tuned 10-class AP (21.71 vs 21.7) before any merging.
+
+| Model | Input | AP | AP50 | AP75 | AP_small | AP_medium | AP_large | AR@100 | AR_small |
+|-------|------:|---:|-----:|-----:|---------:|----------:|---------:|-------:|---------:|
+| COCO weights (zero-shot) | 640 | 9.0 | 16.3 | 8.5 | 3.0 | 14.9 | 52.6 | 18.1 | 6.3 |
+| COCO weights (zero-shot) | 800 | 11.8 | 20.9 | 11.4 | 5.1 | 18.9 | 56.2 | 22.5 | 10.8 |
+| **Fine-tuned** | 800 | **26.2** | **46.8** | **24.8** | **14.9** | **38.2** | **59.9** | **36.7** | **24.2** |
+
+Per-class AP (6 merged classes, 800):
+
+| Class | COCO | Fine-tuned | Gain |
+|-------|-----:|-----------:|-----:|
+| car | 33.6 | 53.5 | +19.9 |
+| bus | 13.9 | 33.2 | +19.4 |
+| truck | 6.0 | 22.6 | +16.6 |
+| motor | 5.0 | 20.7 | +15.7 |
+| person | 10.3 | 20.4 | +10.2 |
+| bicycle | 1.8 | 6.4 | +4.6 |
+
+The 6-class numbers are higher than the 10-class ones (26.2 vs 21.7) because the two hardest classes are excluded and confusable pairs are merged; compare rows within this table only.
+
 ### Per-class AP (final)
 
 | Class | AP | Class | AP |
@@ -67,6 +90,8 @@ Per-class AP, FP16 → INT8 (FP32 non-quantized layers):
 * * *
 
 ## Analysis
+
+**0. Fine-tuning closes a domain gap, and the gap is mostly about small objects.** On the shared classes, fine-tuning raises AP from 11.8 to 26.2 at the same 800 input. The gain is uneven by size: AP_small nearly triples (5.1 → 14.9) and AP_medium doubles (18.9 → 38.2), but AP_large barely moves (56.2 → 59.9), and the COCO model even has slightly higher AR_large (68.2 vs 66.7). Large objects in VisDrone, such as a bus filling part of the frame, already look like COCO objects. Small ones are seen from above, a few pixels wide, in crowds, which COCO rarely contains. Resolution alone is not the answer: moving the COCO model from 640 to 800 adds only 2.7 AP, while fine-tuning at 800 adds 14.4. Vehicle classes gain the most (+16 to +20); `person` gains less (+10), since a pedestrian seen from directly above is only a head and shoulders.
 
 **1. Small objects are the bottleneck.** AP_small (12.4) is a quarter of AP_large (49.5). From epoch 10 to 15, AP_large rose by 12 points but AP_small by only 2.4, so longer training mainly helps objects that are already easy. A 1920×1080 frame resized to 800 shrinks every object by about 0.42×, so a 30-pixel motorbike reaches the network at roughly 12 pixels, only one or two cells on the stride-8 feature map. Improving small objects needs more resolution or a finer feature level, not more epochs.
 
@@ -171,6 +196,7 @@ yolo_deploy/
 └── yolox-visdrone/           # this repo
     ├── scripts/
     │   ├── visdrone2coco.py        # VisDrone → COCO conversion
+    │   ├── eval_baseline.py        # before vs after fine-tuning on the 6 shared classes
     │   ├── trt_eval.py             # COCO eval of a TensorRT engine (+ raw-output parity vs ORT)
     │   ├── make_calib.py           # INT8 calibration set from train
     │   ├── calib_list.txt          # the 500 sampled calibration images
@@ -213,6 +239,15 @@ python tools/train.py -f ../yolox-visdrone/exps/yolox_s_visdrone.py -d 1 -b 16 -
 
 ```bash
 python tools/eval.py -f ../yolox-visdrone/exps/yolox_s_visdrone.py -c YOLOX_outputs/yolox_s_visdrone/best_ckpt.pth -b 16 -d 1 --conf 0.001 --fp16 --fuse
+```
+
+Before vs after fine-tuning (6 shared classes):
+
+```bash
+python ../yolox-visdrone/scripts/eval_baseline.py --model finetuned --no-merge   # check: reproduces 10-class AP 21.7
+python ../yolox-visdrone/scripts/eval_baseline.py --model coco --tsize 640
+python ../yolox-visdrone/scripts/eval_baseline.py --model coco --tsize 800
+python ../yolox-visdrone/scripts/eval_baseline.py --model finetuned
 ```
 
 ### 4. Demo
